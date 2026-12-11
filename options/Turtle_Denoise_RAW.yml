@@ -1,0 +1,138 @@
+name: Turtle_Denoise_RAW10
+model_type: VideoRestorationModel
+dataset_type: VideoRAW
+scale: 1
+num_gpu: 1
+manual_seed: 10
+n_sequence: 5 # number of consecutive frames per training sequence
+n_colors: 4   # 4ch packed Bayer (RGGB)
+rgb_range: 1
+no_augment: False
+loss_type: 1*L1
+
+# RAW & Noise settings
+raw_width: 1920
+raw_height: 1080
+bit_depth: 10
+noise_profile: ./data/noise.txt
+noise_coef: 1.0
+agc_mode: random # 'none', 'fixed', 'random'
+agc_fixed: 1.0
+agc_min: 1.0
+agc_max: 8.0
+
+# Training patch size (in packed 4ch space; unpacked Bayer crop is patch_size * 2)
+patch_size: 192
+size_must_mode: 8
+model: Turtle_t1_arch
+
+# Folder containing per-video subfolders with sequential .raw files
+dir_data: ['./datasets/raw_train']
+
+pretrain_models_dir: None
+type: denoising
+dim: 64
+Enc_blocks: [2, 6, 10]
+Middle_blocks: 11
+Dec_blocks: [10, 6, 2]
+num_refinement_blocks: 2
+use_both_input: False
+num_heads: [1, 2, 4, 8]
+num_frames_tocache: 3
+ffn_expansion_factor: 2.5
+
+encoder1_attn_type1 : "ReducedAttn"
+encoder1_attn_type2 : "ReducedAttn"
+encoder1_ffw_type : "FFW"
+
+encoder2_attn_type1 : "ReducedAttn"
+encoder2_attn_type2 : "ReducedAttn"
+encoder2_ffw_type : "FFW"
+
+encoder3_attn_type1 : "Channel"
+encoder3_attn_type2 : "Channel"
+encoder3_ffw_type : "GFFW"
+
+decoder1_attn_type1 : "Channel"
+decoder1_attn_type2 : "CHM"
+decoder1_ffw_type : "GFFW"
+
+decoder2_attn_type1 : "Channel"
+decoder2_attn_type2 : "CHM"
+decoder2_ffw_type : "GFFW"
+
+decoder3_attn_type1 : "Channel"
+decoder3_attn_type2 : "CHM"
+decoder3_ffw_type : "GFFW"
+
+latent_attn_type1 : "FHR"
+latent_attn_type2 : "Channel"
+latent_attn_type3 : "FHR"
+latent_ffw_type : "GFFW"
+
+refinement_attn_type1 : "ReducedAttn"
+refinement_attn_type2 : "ReducedAttn"
+refinement_ffw_type : "GFFW"
+
+prompt_attn: "NoAttn"
+prompt_ffw: "GFFW"
+
+datasets:
+  train:
+    name: raw-train
+    use_shuffle: true
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 2
+    dataset_enlarge_ratio: 1
+    prefetch_mode: ~
+
+  val:
+    name: raw-val
+    dir_data: ['./datasets/raw_val']
+    agc_mode: fixed
+    agc_fixed: 4.0
+
+path:
+  pretrain_network_g: ~
+  resume_state: ~
+
+train:
+  optim_g:
+    type: AdamW
+    lr: !!float 4e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: TrueCosineAnnealingLR
+    T_max: 250000
+    eta_min: !!float 1e-7
+
+  total_iter: 250000
+  warmup_iter: -1
+
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1
+    reduction: mean
+
+val:
+  val_freq: 10000
+  save_img: true
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 0
+      test_y_channel: false
+
+logger:
+  print_freq: 200
+  save_checkpoint_freq: !!float 10000
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+
+dist_params:
+  backend: nccl
+  port: 29500
