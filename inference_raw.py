@@ -48,6 +48,7 @@ def run_inference_patched(
     tile_overlap,
     prev_patch_dict_k=None,
     prev_patch_dict_v=None,
+    prev_conf=None,
     img_multiple_of=8,
 ):
     _, _, height, width = img_curr.shape
@@ -56,6 +57,7 @@ def run_inference_patched(
 
     img_curr_pad = F.pad(img_curr, (0, padw, 0, padh), mode='reflect')
     img_prev_pad = F.pad(img_prev, (0, padw, 0, padh), mode='reflect')
+    conf_pad = F.pad(prev_conf, (0, padw, 0, padh), mode='replicate') if prev_conf is not None else None
 
     b, c, h, w = img_curr_pad.shape
     tile = min(tile, h, w)
@@ -66,6 +68,8 @@ def run_inference_patched(
     w_idx_list = list(range(0, w - tile, stride)) + [w - tile]
 
     E = torch.zeros(b, c, h, w, dtype=img_curr_pad.dtype)
+    E_conf = torch.zeros(b, 1, h, w, dtype=torch.float32)
+    has_conf = False
     W = torch.zeros_like(E)
 
     patch_dict_k = {}
@@ -75,6 +79,11 @@ def run_inference_patched(
             key = f"{h_idx}-{w_idx}"
             in_curr = img_curr_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile]
             in_prev = img_prev_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile]
+            in_conf = (
+                conf_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile].to(device)
+                if conf_pad is not None
+                else None
+            )
 
             x = torch.cat([in_prev.unsqueeze(1), in_curr.unsqueeze(1)], dim=1).to(device)
 
@@ -84,30 +93,44 @@ def run_inference_patched(
             else:
                 old_k, old_v = None, None
 
-            out_patch, k_c, v_c = model(x.float(), old_k, old_v)
+            out_patch, k_c, v_c, conf_patch = model(
+                x.float(), old_k, old_v, prev_conf=in_conf, return_conf=True
+            )
             patch_dict_k[key] = [t.detach().cpu() if t is not None else None for t in k_c]
             patch_dict_v[key] = [t.detach().cpu() if t is not None else None for t in v_c]
 
             out_patch = out_patch.detach().cpu()
             E[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(out_patch)
             W[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(1.0)
+            if conf_patch is not None:
+                has_conf = True
+                E_conf[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(conf_patch.detach().cpu())
 
     restored = E.div_(W).clamp(0.0, 1.0)
-    return restored[..., :height, :width], patch_dict_k, patch_dict_v
+    next_conf = E_conf.div_(W[:, :1])[..., :height, :width] if has_conf else None
+    return restored[..., :height, :width], patch_dict_k, patch_dict_v, next_conf
 
 
-def run_inference_full(img_prev, img_curr, model, device, k_cache, v_cache, img_multiple_of=8):
+def run_inference_full(img_prev, img_curr, model, device, k_cache, v_cache, prev_conf=None, img_multiple_of=8):
     _, _, height, width = img_curr.shape
     padh = (img_multiple_of - height % img_multiple_of) % img_multiple_of
     padw = (img_multiple_of - width % img_multiple_of) % img_multiple_of
 
     img_curr_pad = F.pad(img_curr, (0, padw, 0, padh), mode='reflect')
     img_prev_pad = F.pad(img_prev, (0, padw, 0, padh), mode='reflect')
+    conf_pad = (
+        F.pad(prev_conf, (0, padw, 0, padh), mode='replicate').to(device)
+        if prev_conf is not None
+        else None
+    )
 
     x = torch.cat([img_prev_pad.unsqueeze(1), img_curr_pad.unsqueeze(1)], dim=1).to(device)
-    out, k_cache, v_cache = model(x.float(), k_cache, v_cache)
+    out, k_cache, v_cache, next_conf = model(
+        x.float(), k_cache, v_cache, prev_conf=conf_pad, return_conf=True
+    )
     out = out.detach().cpu().clamp(0.0, 1.0)
-    return out[..., :height, :width], k_cache, v_cache
+    next_conf = next_conf.detach().cpu()[..., :height, :width] if next_conf is not None else None
+    return out[..., :height, :width], k_cache, v_cache, next_conf
 
 
 def main():
@@ -155,9 +178,16 @@ def main():
         raise FileNotFoundError(f"No .raw files found in {args.input_dir}")
 
     os.makedirs(args.output_dir, exist_ok=True)
-    print(f"Found {len(raw_files)} RAW frames ({args.width}x{args.height}, {args.bit_depth}-bit) on {device}")
+    use_recurrent_output = bool(opt.get('use_recurrent_output', False))
+    print(
+        f"Found {len(raw_files)} RAW frames ({args.width}x{args.height}, {args.bit_depth}-bit) on {device} "
+        f"| use_both_input={opt.get('use_both_input', False)}, "
+        f"use_recurrent_output={use_recurrent_output}, "
+        f"use_pyramid_align={opt.get('use_pyramid_align', False)}"
+    )
 
     prev_frame = None
+    prev_conf = None
     k_cache, v_cache = None, None
 
     with torch.no_grad():
@@ -167,7 +197,7 @@ def main():
                 prev_frame = curr_frame
 
             if args.tile > 0:
-                out_4ch, k_cache, v_cache = run_inference_patched(
+                out_4ch, k_cache, v_cache, prev_conf = run_inference_patched(
                     prev_frame,
                     curr_frame,
                     model,
@@ -176,15 +206,16 @@ def main():
                     tile_overlap=args.tile_overlap,
                     prev_patch_dict_k=k_cache,
                     prev_patch_dict_v=v_cache,
+                    prev_conf=prev_conf,
                 )
             else:
-                out_4ch, k_cache, v_cache = run_inference_full(
-                    prev_frame, curr_frame, model, device, k_cache, v_cache
+                out_4ch, k_cache, v_cache, prev_conf = run_inference_full(
+                    prev_frame, curr_frame, model, device, k_cache, v_cache, prev_conf=prev_conf
                 )
 
             out_path = os.path.join(args.output_dir, os.path.basename(raw_path))
             save_4ch_as_raw(out_4ch, out_path, max_val)
-            prev_frame = curr_frame
+            prev_frame = out_4ch if use_recurrent_output else curr_frame
 
     print(f"Saved denoised RAW frames to {args.output_dir}")
 

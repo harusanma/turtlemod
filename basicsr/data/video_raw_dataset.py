@@ -55,7 +55,9 @@ class VideoRAWSyntheticNoiseDataset(data.Dataset):
 
         # Noise profile table (luminance values vs noise stddev)
         noise_profile_path = phase_opt.get('noise_profile', args.get('noise_profile', None))
-        if noise_profile_path is not None and os.path.exists(noise_profile_path):
+        if noise_profile_path is not None:
+            if not os.path.exists(noise_profile_path):
+                raise FileNotFoundError(f"noise_profile not found: {noise_profile_path}")
             with open(noise_profile_path, 'r') as f:
                 lines = [line.strip() for line in f.readlines() if line.strip()]
                 self.values = np.array([float(x) for x in lines[0].split(':')[1].split(',')], dtype=np.float32)
@@ -145,7 +147,7 @@ class VideoRAWSyntheticNoiseDataset(data.Dataset):
         else:
             final_std = self.default_noise_std * agc * self.noise_coef
 
-        noise = np.random.normal(loc=0.0, scale=final_std).astype(np.float32)
+        noise = np.random.normal(loc=0.0, scale=final_std, size=img_gt.shape).astype(np.float32)
         img_lq = np.clip(img_gt + noise, 0.0, self.max_val)
         return img_lq
 

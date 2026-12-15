@@ -29,6 +29,11 @@ class VideoRestorationModel(BaseModel):
         self.net_g = create_video_model(opt)
         self.net_g = self.model_to_device(self.net_g)
         self.n_sequence = opt['n_sequence']
+        self.use_recurrent_output = opt.get('use_recurrent_output', False)
+        train_cfg = opt.get('train', {})
+        self.temporal_loss_weight = float(train_cfg.get('temporal_loss_weight', 0.0))
+        self.fft_loss_weight = float(train_cfg.get('fft_loss_weight', 0.0))
+        self.grad_loss_weight = float(train_cfg.get('grad_loss_weight', 0.0))
         load_path = self.opt['path'].get('pretrain_network_g', None)
         if load_path is not None:
             self.load_network(self.net_g, load_path,
@@ -76,29 +81,92 @@ class VideoRestorationModel(BaseModel):
         self.lq = lq.to(self.device).half()
         self.gt = gt.to(self.device)
 
+    @staticmethod
+    def _compute_fft_loss(pred, target):
+        # Run 2D real FFT in FP32 to avoid cuFFT FP16 non-power-of-two restrictions
+        with torch.cuda.amp.autocast(enabled=False):
+            pf = torch.fft.rfft2(pred.float(), norm='ortho')
+            tf = torch.fft.rfft2(target.float(), norm='ortho')
+            return F.l1_loss(torch.view_as_real(pf), torch.view_as_real(tf))
+
+    @staticmethod
+    def _compute_multiscale_grad_loss(pred, target):
+        with torch.cuda.amp.autocast(enabled=False):
+            p, t = pred.float(), target.float()
+            loss_val = 0.0
+            for s in range(3):
+                if s > 0:
+                    p = F.avg_pool2d(p, 2)
+                    t = F.avg_pool2d(t, 2)
+                p_dx = p[..., :, 1:] - p[..., :, :-1]
+                t_dx = t[..., :, 1:] - t[..., :, :-1]
+                p_dy = p[..., 1:, :] - p[..., :-1, :]
+                t_dy = t[..., 1:, :] - t[..., :-1, :]
+                loss_val = loss_val + 0.5 * (F.l1_loss(p_dx, t_dx) + F.l1_loss(p_dy, t_dy))
+            return loss_val / 3.0
+
     def optimize_parameters(self, current_iter):
         self.optimizer_g.zero_grad()
         with torch.cuda.amp.autocast():
             loss_dict = OrderedDict()
             loss_dict['l_pix'] = 0
+            if self.temporal_loss_weight > 0:
+                loss_dict['l_temp'] = 0
+            if self.fft_loss_weight > 0:
+                loss_dict['l_fft'] = 0
+            if self.grad_loss_weight > 0:
+                loss_dict['l_grad'] = 0
 
             frame_num = self.lq.shape[1]
             k_cache, v_cache = None, None
+            prev_out = None
+            prev_conf = None
+            prev_gt = None
             for j in range(frame_num):
                 target_g_images = self.gt[:, j, :, :, :]
-                current_input = self.lq[:, j,:, :, :].unsqueeze(1)
-                pre_input = self.lq[:, j if j == 0 else j-1, :, :, :].unsqueeze(1)
-                
-                input = torch.concat([pre_input, current_input], dim=1)                
-                (out_g, k_cache, v_cache) = self.net_g(input, k_cache, v_cache)
+                current_input = self.lq[:, j, :, :, :].unsqueeze(1)
+                if j == 0:
+                    pre_input = current_input
+                elif self.use_recurrent_output:
+                    pre_input = prev_out.clamp(0.0, 1.0).to(current_input.dtype).unsqueeze(1)
+                else:
+                    pre_input = self.lq[:, j - 1, :, :, :].unsqueeze(1)
+
+                input = torch.concat([pre_input, current_input], dim=1)
+                (out_g, k_cache, v_cache, next_conf) = self.net_g(
+                    input, k_cache, v_cache, prev_conf=prev_conf, return_conf=True
+                )
+                prev_conf = next_conf
 
                 l_pix = self.loss(out_g, target_g_images)
                 loss_dict['l_pix'] += l_pix
 
+                if self.fft_loss_weight > 0:
+                    loss_dict['l_fft'] += self._compute_fft_loss(out_g, target_g_images)
+
+                if self.grad_loss_weight > 0:
+                    loss_dict['l_grad'] += self._compute_multiscale_grad_loss(out_g, target_g_images)
+
+                if self.temporal_loss_weight > 0 and j > 0:
+                    l_temp = self.loss(out_g - prev_out, target_g_images - prev_gt)
+                    loss_dict['l_temp'] += l_temp
+
+                prev_out = out_g
+                prev_gt = target_g_images
+
         # normalize w.r.t. total frames seen.
         loss_dict['l_pix'] /= frame_num
-        l_total = loss_dict['l_pix'] + 0 * sum(p.sum() for p in self.net_g.parameters())
-        loss_dict['l_pix'] = loss_dict['l_pix']
+        l_total = loss_dict['l_pix']
+        if self.fft_loss_weight > 0:
+            loss_dict['l_fft'] /= frame_num
+            l_total = l_total + self.fft_loss_weight * loss_dict['l_fft']
+        if self.grad_loss_weight > 0:
+            loss_dict['l_grad'] /= frame_num
+            l_total = l_total + self.grad_loss_weight * loss_dict['l_grad']
+        if self.temporal_loss_weight > 0 and frame_num > 1:
+            loss_dict['l_temp'] /= (frame_num - 1)
+            l_total = l_total + self.temporal_loss_weight * loss_dict['l_temp']
+        l_total = l_total + 0 * sum(p.sum() for p in self.net_g.parameters())
 
         self.scaler.scale(l_total).backward()
         self.scaler.unscale_(self.optimizer_g)
@@ -110,24 +178,109 @@ class VideoRestorationModel(BaseModel):
 
     def test(self):
         self.net_g.eval()
+        torch.cuda.empty_cache()
+        tile = self.opt.get('val', {}).get('tile', 0)
+        tile_overlap = self.opt.get('val', {}).get('tile_overlap', 32)
         with torch.no_grad():
             self.outputs_list = []
             self.gt_lists = []
             self.lq_lists = []
             frame_num = self.lq.shape[1]
-            k_cache, v_cache = None, None
-            for j in range(frame_num):
-                target_g_images = self.gt[:, j, :, :, :]    
-                current_input = self.lq[:, j,:, :, :].unsqueeze(1)
-                pre_input = self.lq[:, j if j == 0 else j-1, :, :, :].unsqueeze(1)
-                input = torch.concat([pre_input, current_input], dim=1)
-                out_g, k_cache, v_cache = self.net_g(input.float(), 
-                                                     k_cache, 
-                                                     v_cache)
-                self.outputs_list.append(out_g)
-                self.gt_lists.append(target_g_images)
-                self.lq_lists.append(self.lq[:, j,:, :, :])
+            if tile and tile > 0:
+                self._test_tiled(frame_num, tile, tile_overlap)
+            else:
+                k_cache, v_cache = None, None
+                prev_out = None
+                prev_conf = None
+                for j in range(frame_num):
+                    target_g_images = self.gt[:, j, :, :, :]
+                    current_input = self.lq[:, j, :, :, :].unsqueeze(1)
+                    if j == 0:
+                        pre_input = current_input
+                    elif self.use_recurrent_output:
+                        pre_input = prev_out.clamp(0.0, 1.0).to(current_input.dtype).unsqueeze(1)
+                    else:
+                        pre_input = self.lq[:, j - 1, :, :, :].unsqueeze(1)
+                    input = torch.concat([pre_input, current_input], dim=1)
+                    out_g, k_cache, v_cache, next_conf = self.net_g(
+                        input.float(), k_cache, v_cache, prev_conf=prev_conf, return_conf=True
+                    )
+                    prev_out = out_g.detach()
+                    prev_conf = next_conf.detach() if next_conf is not None else None
+                    self.outputs_list.append(out_g.detach().cpu())
+                    self.gt_lists.append(target_g_images.detach().cpu())
+                    self.lq_lists.append(self.lq[:, j, :, :, :].detach().cpu())
+        torch.cuda.empty_cache()
         self.net_g.train()
+
+    def _test_tiled(self, frame_num, tile, tile_overlap, img_multiple_of=8):
+        b, _, c, height, width = self.lq.shape
+        padh = (img_multiple_of - height % img_multiple_of) % img_multiple_of
+        padw = (img_multiple_of - width % img_multiple_of) % img_multiple_of
+        tile = min(tile, height + padh, width + padw)
+        stride = max(1, tile - tile_overlap)
+        h_idx_list = list(range(0, height + padh - tile, stride)) + [height + padh - tile]
+        w_idx_list = list(range(0, width + padw - tile, stride)) + [width + padw - tile]
+
+        prev_k_dict, prev_v_dict = None, None
+        prev_restored = None
+        prev_conf_full = None
+        for j in range(frame_num):
+            curr = self.lq[:, j, :, :, :].float()
+            if j == 0:
+                prev = curr
+            elif self.use_recurrent_output:
+                prev = prev_restored.to(self.device)
+            else:
+                prev = self.lq[:, j - 1, :, :, :].float()
+            curr_pad = F.pad(curr, (0, padw, 0, padh), mode='reflect')
+            prev_pad = F.pad(prev, (0, padw, 0, padh), mode='reflect')
+            conf_pad = (
+                F.pad(prev_conf_full.to(self.device), (0, padw, 0, padh), mode='replicate')
+                if prev_conf_full is not None
+                else None
+            )
+
+            E = torch.zeros(b, c, height + padh, width + padw, dtype=torch.float32)
+            E_conf = torch.zeros(b, 1, height + padh, width + padw, dtype=torch.float32)
+            has_conf = False
+            W = torch.zeros_like(E)
+            curr_k_dict, curr_v_dict = {}, {}
+
+            for h_idx in h_idx_list:
+                for w_idx in w_idx_list:
+                    key = f'{h_idx}-{w_idx}'
+                    in_c = curr_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile]
+                    in_p = prev_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile]
+                    in_conf = (
+                        conf_pad[..., h_idx:h_idx + tile, w_idx:w_idx + tile]
+                        if conf_pad is not None
+                        else None
+                    )
+                    x = torch.concat([in_p.unsqueeze(1), in_c.unsqueeze(1)], dim=1)
+                    if prev_k_dict is not None:
+                        old_k = [t.to(self.device) if t is not None else None for t in prev_k_dict[key]]
+                        old_v = [t.to(self.device) if t is not None else None for t in prev_v_dict[key]]
+                    else:
+                        old_k, old_v = None, None
+                    out_p, k_c, v_c, conf_p = self.net_g(
+                        x, old_k, old_v, prev_conf=in_conf, return_conf=True
+                    )
+                    curr_k_dict[key] = [t.detach().cpu() if t is not None else None for t in k_c]
+                    curr_v_dict[key] = [t.detach().cpu() if t is not None else None for t in v_c]
+                    E[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(out_p.detach().cpu())
+                    W[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(1.0)
+                    if conf_p is not None:
+                        has_conf = True
+                        E_conf[..., h_idx:h_idx + tile, w_idx:w_idx + tile].add_(conf_p.detach().cpu())
+
+            prev_k_dict, prev_v_dict = curr_k_dict, curr_v_dict
+            restored = E.div_(W)[..., :height, :width]
+            prev_restored = restored.clamp(0.0, 1.0)
+            prev_conf_full = E_conf.div_(W[:, :1])[..., :height, :width] if has_conf else None
+            self.outputs_list.append(restored)
+            self.gt_lists.append(self.gt[:, j, :, :, :].detach().cpu())
+            self.lq_lists.append(self.lq[:, j, :, :, :].detach().cpu())
     
     def non_cached_test(self):
         # proxy to the actual scores to save time.
@@ -164,7 +317,7 @@ class VideoRestorationModel(BaseModel):
             if idx % world_size != rank:
                 continue
 
-            folder_name, img_name = val_data[len(val_data)-1][0][0].split('.')
+            folder_name, img_name = val_data[len(val_data)-1][0][0].split('.', 1)
             self.feed_data(val_data)
             self.test()
 

@@ -36,7 +36,9 @@ Enc_blocks: [2, 6, 10]
 Middle_blocks: 11
 Dec_blocks: [10, 6, 2]
 num_refinement_blocks: 2
-use_both_input: False
+use_both_input: True
+use_recurrent_output: True # feed previous frame's denoised output (t-1) into t
+use_pyramid_align: True    # coarse-to-fine pyramid grid_sample warp + confidence gate for t-1
 num_heads: [1, 2, 4, 8]
 num_frames_tocache: 3
 ffn_expansion_factor: 2.5
@@ -115,6 +117,9 @@ train:
     type: L1Loss
     loss_weight: 1
     reduction: mean
+  temporal_loss_weight: 0.5 # L1((out_t - out_{t-1}) - (gt_t - gt_{t-1}))
+  fft_loss_weight: 0.05     # 2D ortho rfft2 frequency spectrum L1 loss
+  grad_loss_weight: 0.2     # Multi-scale (1x, 1/2x, 1/4x) spatial gradient L1 loss
 
 val:
   val_freq: 10000
